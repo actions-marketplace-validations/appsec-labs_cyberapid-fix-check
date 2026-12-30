@@ -1,5 +1,5 @@
 name: 'CybeRapid Fix Check'
-description: 'Ask for a fix check of a project in the CybeRapid by AppSec Labs portal. Each one uses one included retest round.'
+description: 'Ask for a fix check (each uses one included retest round) or a release check in the CybeRapid by AppSec Labs portal.'
 author: 'AppSec Labs'
 branding:
   icon: 'shield'
@@ -9,23 +9,42 @@ inputs:
     description: >-
       Your organization's portal API key, created by its main contact in the portal under Settings → Integrations.
       Pass it from a repository secret, for example secrets.CYBERAPID_API_KEY. It is masked in the job log.
+      A release check needs a key created with "This key may start tests" ticked.
     required: true
+  request:
+    description: >-
+      What to ask for: fix-check (a fix check of a project, the default) or release-test (a release check of the
+      system your cover tests).
+    required: false
+    default: 'fix-check'
   project-id:
     description: >-
-      The project ID: the ProjectId= value in the address of the project's page in the portal
+      Needed for a fix check. The project ID: the ProjectId= value in the address of the project's page in the portal
       (a GUID such as 3f2c9a52-7b1e-4d6a-9c0e-5a8d1b2f4e77).
-    required: true
+    required: false
+  cover-id:
+    description: >-
+      Needed for a release check. The cover ID, shown in the portal under Settings → Integrations
+      (a GUID such as 7a1d4c80-2b5f-4e93-8d6a-1c9e0f3b5a27).
+    required: false
+  version:
+    description: >-
+      For a release check: the version you released, one line of at most 60 characters. Without it, the name of the tag
+      or branch the workflow runs on.
+    required: false
   base-url:
     description: 'The portal address, https with no path.'
     required: false
     default: 'https://portal.cyberapid.com'
 outputs:
   request-id:
-    description: 'The ID of the fix check request (empty when a fix check of the project was already waiting).'
+    description: 'The ID of the request (empty when a fix check of the project was already waiting).'
   state:
-    description: 'waiting when the fix check was asked; already_waiting when one was already waiting and no new one was asked.'
+    description: >-
+      Fix check: waiting when it was asked; already_waiting when one was already waiting and no new one was asked.
+      Release check: accepted when it was asked.
   link:
-    description: 'The page of the portal where the fix checks of the project are followed.'
+    description: 'The page of the portal where the request is followed.'
 runs:
   using: 'node24'
   main: 'index.js'

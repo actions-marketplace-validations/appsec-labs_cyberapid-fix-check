@@ -1,8 +1,10 @@
 'use strict';
 
-// CybeRapid by AppSec Labs — "Ask for a Fix Check" GitHub Action.
+// CybeRapid by AppSec Labs — GitHub Action: ask for a fix check or for a release check.
 //
-// One call to the portal API: POST /api/v1/projects/{project-id}/fix-checks. It prints the
+// One call to the portal API. request: fix-check (the default) → POST
+// /api/v1/projects/{project-id}/fix-checks; request: release-test → POST
+// /api/v1/covers/{cover-id}/release-tests with the version and the commit. It prints the
 // state of the request and the portal link, and sets the outputs request-id, state and link.
 // No dependencies: Node's own fetch. The API key is a bearer token in the Authorization
 // header only; it is masked in the job log and never written to output or error text.
@@ -16,17 +18,58 @@ const BASE_URL_PATTERN = /^https:\/\/[^/?#@\s\\]+$/i; // https, a host (and port
 const REQUEST_TIMEOUT_MS = 30000;
 const MAX_SERVER_TEXT = 500;
 const MAX_BODY_CHARS = 64 * 1024;
-const USER_AGENT = 'cyberapid-fix-check-action/1.0';
+const MAX_VERSION_CHARS = 60; // the portal's own limit
+const COMMIT_PATTERN = /^[0-9a-f]{7,64}$/i;
+const USER_AGENT = 'cyberapid-fix-check-action/1.1';
 
-// A new request is always "waiting" (to be recorded in the portal); any other state in a POST answer is unexpected.
+// A new request still has to be recorded; any other state than the one named in REQUESTS is unexpected in a POST answer.
 const WAITING_TEXT = 'waiting to be recorded in the portal';
 
-// A 409 means nothing was asked; the portal's message says why. The words used when it sends none:
-const NOT_ASKED_TEXT = {
-  gate_closed: 'a fix check of this project cannot be asked now',
-  nothing_to_check: 'no finding of this project is open for a fix check',
-  use_portal: 'ask for this fix check in the portal',
+// The two requests. notAsked: the answers "<status> <error code>" that mean nothing was asked — the portal's message says
+// why; the words here are used when it sends none.
+const REQUESTS = {
+  'fix-check': {
+    noun: 'fix check',
+    idInput: 'project-id',
+    idRefusal: 'The project-id input must be a project ID, a GUID such as 3f2c9a52-7b1e-4d6a-9c0e-5a8d1b2f4e77: '
+      + 'the ProjectId= value in the address of the project\'s page in the portal.',
+    subject: 'project',
+    path: (id) => `/api/v1/projects/${id}/fix-checks`,
+    page: (baseUrl, id) => `${baseUrl}/Retest/History?ProjectId=${id}`,
+    body: () => null,
+    newState: 'waiting',
+    notAsked: {
+      '409 gate_closed': 'a fix check of this project cannot be asked now',
+      '409 nothing_to_check': 'no finding of this project is open for a fix check',
+      '409 use_portal': 'ask for this fix check in the portal',
+    },
+    notFoundHelp: 'the ProjectId= value in the address of the project\'s page in the portal',
+    tooManyCalls: 'Too many calls with this API key.',
+    beforeAgain: 'check the fix checks of the project in the portal before running the step again (a second request is '
+      + 'refused while the first one is waiting)',
+  },
+  'release-test': {
+    noun: 'release check',
+    idInput: 'cover-id',
+    idRefusal: 'The cover-id input must be a cover ID, a GUID such as 7a1d4c80-2b5f-4e93-8d6a-1c9e0f3b5a27. The portal '
+      + 'shows the IDs of your covers under Settings → Integrations.',
+    subject: 'cover',
+    path: (id) => `/api/v1/covers/${id}/release-tests`,
+    page: (baseUrl, id) => `${baseUrl}/Cover/Index?coverId=${id}`,
+    body: (env) => JSON.stringify(releaseOf(env)),
+    newState: 'accepted',
+    notAsked: {
+      '400 bad_request': 'the portal did not accept the version or the commit',
+      '409 key_not_allowed': 'this API key may not start tests',
+      '409 not_available': 'release checks are not set up for this system',
+    },
+    notFoundHelp: 'the portal shows the IDs of your covers under Settings → Integrations',
+    tooManyCalls: 'Too many calls with this API key or for this cover.',
+    beforeAgain: 'look at the release checks of the cover in the portal. Running the step again is safe, because calls '
+      + 'for one cover that come close together are joined into one release check',
+  },
 };
+const DEFAULT_REQUEST = 'fix-check';
 
 const UNAUTHORIZED_TEXT =
   'The portal did not accept the API key. Check that the api-key input holds the complete key and that the key is '
@@ -57,10 +100,29 @@ const normalizeBaseUrl = (raw) => {
   return BASE_URL_PATTERN.test(url) ? url : null;
 };
 
-const historyLink = (baseUrl, projectId) => `${baseUrl}/Retest/History?ProjectId=${projectId}`;
+// At most MAX_VERSION_CHARS UTF-16 units, never half a character.
+const cutVersion = (text) => {
+  let cut = '';
+  for (const character of text) {
+    if (cut.length + character.length > MAX_VERSION_CHARS) {
+      break;
+    }
+    cut += character;
+  }
+  return cut;
+};
 
-// The portal's link, absolute; a missing or odd one falls back to the project's fix check page.
-const linkOf = (value, baseUrl, projectId) => {
+// What a release check names: the version input as it is (the portal refuses one that breaks its rule), else the
+// tag or branch name GitHub gives every step, without its invisible format characters (such as U+200D; the portal
+// refuses them) and cut to the portal's limit; and the commit of the workflow run.
+const releaseOf = (env) => {
+  const version = readInput(env, 'version') || cutVersion((env.GITHUB_REF_NAME || '').replace(/\p{Cf}/gu, '').trim());
+  const commit = (env.GITHUB_SHA || '').trim();
+  return { ...(version ? { version } : {}), ...(COMMIT_PATTERN.test(commit) ? { commit } : {}) };
+};
+
+// The portal's link, absolute; a missing or odd one falls back to the page where the request is followed.
+const linkOf = (value, baseUrl, id, request = REQUESTS[DEFAULT_REQUEST]) => {
   if (typeof value === 'string') {
     const link = cleanServerText(value);
     if (/^https:\/\/\S+$/i.test(link)) {
@@ -70,7 +132,7 @@ const linkOf = (value, baseUrl, projectId) => {
       return `${baseUrl}${link}`;
     }
   }
-  return historyLink(baseUrl, projectId);
+  return request.page(baseUrl, id);
 };
 
 const parseJson = (text) => {
@@ -135,40 +197,52 @@ const run = async ({ env, fetch, write, appendFile = fs.appendFileSync }) => {
       + 'long). Copy the key again into the repository secret.');
   }
 
-  const projectId = readInput(env, 'project-id');
-  if (!GUID_PATTERN.test(projectId)) {
-    return fail('The project-id input must be a project ID, a GUID such as 3f2c9a52-7b1e-4d6a-9c0e-5a8d1b2f4e77: '
-      + 'the ProjectId= value in the address of the project\'s page in the portal.');
+  const requestName = readInput(env, 'request').toLowerCase() || DEFAULT_REQUEST;
+  if (!Object.prototype.hasOwnProperty.call(REQUESTS, requestName)) {
+    return fail('The request input must be fix-check (the default) or release-test. Nothing was asked.');
+  }
+  const request = REQUESTS[requestName];
+  const Noun = request.noun.charAt(0).toUpperCase() + request.noun.slice(1);
+
+  const id = readInput(env, request.idInput);
+  if (!GUID_PATTERN.test(id)) {
+    return fail(request.idRefusal);
   }
 
   const baseUrl = normalizeBaseUrl(readInput(env, 'base-url'));
   if (!baseUrl) {
     return fail('The base-url input must be an https address with no path, for example https://portal.cyberapid.com.');
   }
+  const page = request.page(baseUrl, id);
+  const body = request.body(env);
 
   let response;
   let bodyText;
   try {
-    response = await fetch(`${baseUrl}/api/v1/projects/${projectId}/fix-checks`, {
+    response = await fetch(`${baseUrl}${request.path(id)}`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${key}`, Accept: 'application/json', 'User-Agent': USER_AGENT },
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: 'application/json',
+        'User-Agent': USER_AGENT,
+        ...(body === null ? {} : { 'Content-Type': 'application/json' }),
+      },
+      ...(body === null ? {} : { body }),
       redirect: 'error', // the key is never carried to another address
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     bodyText = (await response.text()).slice(0, MAX_BODY_CHARS);
   } catch (err) {
     if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
-      return fail(`The portal did not answer within ${REQUEST_TIMEOUT_MS / 1000} seconds. The fix check may or may `
-        + 'not have been asked: check the fix checks of the project in the portal before running the step again (a '
-        + `second request is refused while the first one is waiting): ${historyLink(baseUrl, projectId)}`);
+      return fail(`The portal did not answer within ${REQUEST_TIMEOUT_MS / 1000} seconds. The ${request.noun} may or may `
+        + `not have been asked: ${request.beforeAgain}: ${page}`);
     }
     const code = describeNetworkError(err);
     if (isBeforeSend(code)) {
       return fail(`Could not reach the portal at ${baseUrl} (${code}). Nothing was asked.`);
     }
-    return fail(`The call to the portal at ${baseUrl} broke off (${code}). The fix check may or may not have been `
-      + 'asked: check the fix checks of the project in the portal before running the step again (a second request is '
-      + `refused while the first one is waiting): ${historyLink(baseUrl, projectId)}`);
+    return fail(`The call to the portal at ${baseUrl} broke off (${code}). The ${request.noun} may or may not have been `
+      + `asked: ${request.beforeAgain}: ${page}`);
   }
 
   const status = response.status;
@@ -178,12 +252,12 @@ const run = async ({ env, fetch, write, appendFile = fs.appendFileSync }) => {
   if (status >= 200 && status < 300) {
     const requestId = data && typeof data.requestId === 'string' ? data.requestId.trim() : '';
     const state = data && typeof data.state === 'string' ? data.state.trim() : '';
-    if (!GUID_PATTERN.test(requestId) || state !== 'waiting') {
-      return fail(`The portal answered ${status} in an unexpected way. The fix check may have been asked — look at `
-        + `the fix checks of the project before running again: ${historyLink(baseUrl, projectId)}`);
+    if (!GUID_PATTERN.test(requestId) || state !== request.newState) {
+      return fail(`The portal answered ${status} in an unexpected way. The ${request.noun} may have been asked — look at `
+        + `the ${request.noun}s of the ${request.subject} before running again: ${page}`);
     }
-    const link = linkOf(data.link, baseUrl, projectId);
-    log.info(`Fix check asked for project ${projectId}.`);
+    const link = linkOf(data.link, baseUrl, id, request);
+    log.info(`${Noun} asked for ${request.subject} ${id}.`);
     log.info(`State: ${state} — ${WAITING_TEXT}.`);
     log.info(`Request ID: ${requestId}`);
     log.info(`Follow it in the portal: ${link}`);
@@ -197,34 +271,34 @@ const run = async ({ env, fetch, write, appendFile = fs.appendFileSync }) => {
     return fail(UNAUTHORIZED_TEXT);
   }
   if (status === 404) {
-    return fail(`No project with the ID ${projectId} is visible to this key's organization. Check the project-id `
-      + 'input: the ProjectId= value in the address of the project\'s page in the portal. Nothing was asked.');
+    return fail(`No ${request.subject} with the ID ${id} is visible to this key's organization. Check the `
+      + `${request.idInput} input: ${request.notFoundHelp}. Nothing was asked.`);
   }
-  if (status === 409 && code === 'already_waiting') {
-    const link = historyLink(baseUrl, projectId);
-    log.warning(`A fix check of project ${projectId} is already waiting. No new one was asked.`);
-    log.info(`Follow it in the portal: ${link}`);
+  if (request === REQUESTS['fix-check'] && status === 409 && code === 'already_waiting') {
+    log.warning(`A fix check of project ${id} is already waiting. No new one was asked.`);
+    log.info(`Follow it in the portal: ${page}`);
     log.setOutput('state', 'already_waiting');
-    log.setOutput('link', link);
+    log.setOutput('link', page);
     return 0;
   }
-  if (status === 409 && Object.prototype.hasOwnProperty.call(NOT_ASKED_TEXT, code)) {
-    // gate_closed, nothing_to_check, use_portal: nothing was asked; the portal's message says why.
-    const reason = cleanServerText(data && data.message) || NOT_ASKED_TEXT[code];
-    return fail(`The fix check was not asked: ${reason}`
-      + `${/[.!?]$/.test(reason) ? '' : '.'} Details in the portal: ${historyLink(baseUrl, projectId)}`);
+  const answer = `${status} ${code}`;
+  if (Object.prototype.hasOwnProperty.call(request.notAsked, answer)) {
+    // Nothing was asked; the portal's message says why.
+    const reason = cleanServerText(data && data.message) || request.notAsked[answer];
+    return fail(`The ${request.noun} was not asked: ${reason}`
+      + `${/[.!?]$/.test(reason) ? '' : '.'} Details in the portal: ${page}`);
   }
   if (status === 429) {
     const retryAfter = parseInt(response.headers.get('retry-after') || '', 10);
     const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? `${retryAfter} seconds` : 'a minute';
-    return fail(`Too many calls with this API key. Nothing was asked — wait ${wait} and run the step again.`);
+    return fail(`${request.tooManyCalls} Nothing was asked — wait ${wait} and run the step again.`);
   }
   if (status === 503 && code === 'try_again') {
     return fail('The portal could not take the request just now. Nothing was asked — run the step again in a minute.');
   }
   const errorId = data && typeof data.errorId === 'string' ? cleanServerText(data.errorId).slice(0, 64) : '';
   return fail(`The portal API answered ${status}${code ? ` (${code})` : ''}${errorId ? `, error ID ${errorId}` : ''}. `
-    + `Please try again later. Fix checks of the project: ${historyLink(baseUrl, projectId)}`);
+    + `Please try again later. ${Noun}s of the ${request.subject}: ${page}`);
 };
 
 module.exports = {
@@ -234,6 +308,7 @@ module.exports = {
   cleanServerText,
   normalizeBaseUrl,
   linkOf,
+  releaseOf,
   DEFAULT_BASE_URL,
   KEY_PATTERN,
   GUID_PATTERN,

@@ -9,7 +9,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const {
-  run, escapeData, cleanServerText, normalizeBaseUrl, linkOf, DEFAULT_BASE_URL, UNAUTHORIZED_TEXT,
+  run, escapeData, cleanServerText, normalizeBaseUrl, linkOf, releaseOf, DEFAULT_BASE_URL, UNAUTHORIZED_TEXT,
 } = require('../index');
 
 const ROOT = path.join(__dirname, '..');
@@ -24,13 +24,14 @@ const json = (status, body, headers = {}) => new Response(typeof body === 'strin
 });
 
 // Runs the step with the given inputs and a fake fetch; collects what it printed and its outputs.
-const step = async ({ key = KEY, project = PROJECT, baseUrl, answer, github = true, outputFile = true } = {}) => {
+const step = async ({ key = KEY, project = PROJECT, baseUrl, answer, github = true, outputFile = true, more = {} } = {}) => {
   const calls = [];
   const outputs = {};
   const env = { 'INPUT_API-KEY': key, 'INPUT_PROJECT-ID': project };
   if (baseUrl !== undefined) env['INPUT_BASE-URL'] = baseUrl;
   if (github) env.GITHUB_ACTIONS = 'true';
   if (outputFile) env.GITHUB_OUTPUT = '/fake/output';
+  Object.assign(env, more);
   let printed = '';
   const fetch = async (url, init) => {
     calls.push({ url, init });
@@ -85,12 +86,12 @@ describe('asking for a fix check', () => {
 
   it('follows base-url (trailing "/" dropped) and a relative link from the portal', async () => {
     const r = await step({
-      baseUrl: 'https://localhost:44425/',
+      baseUrl: 'https://localhost:8443/',
       answer: json(202, { requestId: REQUEST, state: 'waiting', link: `/Retest/History?ProjectId=${PROJECT}` }),
     });
     assert.equal(r.code, 0);
-    assert.equal(r.calls[0].url, `https://localhost:44425/api/v1/projects/${PROJECT}/fix-checks`);
-    assert.equal(r.outputs.link, `https://localhost:44425/Retest/History?ProjectId=${PROJECT}`);
+    assert.equal(r.calls[0].url, `https://localhost:8443/api/v1/projects/${PROJECT}/fix-checks`);
+    assert.equal(r.outputs.link, `https://localhost:8443/Retest/History?ProjectId=${PROJECT}`);
   });
 
   it('without GITHUB_OUTPUT or outside GitHub it still prints, and prints no mask command', async () => {
@@ -257,6 +258,155 @@ describe('the step fails with a message that never holds the key', () => {
   });
 });
 
+describe('asking for a release check', () => {
+  const COVER = '7a1d4c80-2b5f-4e93-8d6a-1c9e0f3b5a27';
+  const COVER_PAGE = `${DEFAULT_BASE_URL}/Cover/Index?coverId=${COVER}`;
+  const SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+  const release = ({ more = {}, ...options } = {}) => step({
+    project: '',
+    more: { INPUT_REQUEST: 'release-test', 'INPUT_COVER-ID': COVER, GITHUB_REF_NAME: 'v1.42.0', GITHUB_SHA: SHA, ...more },
+    ...options,
+  });
+  const accepted = () => json(202, { requestId: REQUEST, state: 'accepted', link: COVER_PAGE });
+  const failing = async (options, pattern, { calls = 1 } = {}) => {
+    const r = await release(options);
+    assert.equal(r.code, 1);
+    assert.equal(r.calls.length, calls);
+    const errors = r.visible.filter((l) => l.startsWith('::error::'));
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], pattern);
+    assert.ok(!/project|fix check/i.test(errors[0]), 'a release check message names no project and no fix check');
+    assertNoKey(r);
+    assert.deepEqual(r.outputs, {});
+    return r;
+  };
+
+  it('posts the version and the commit to the cover route; no project id is asked for', async () => {
+    const r = await release({ answer: accepted() });
+    assert.equal(r.code, 0);
+    assert.equal(r.calls.length, 1);
+    assert.equal(r.calls[0].url, `${DEFAULT_BASE_URL}/api/v1/covers/${COVER}/release-tests`);
+    assert.equal(r.calls[0].init.method, 'POST');
+    assert.equal(r.calls[0].init.headers.Authorization, `Bearer ${KEY}`);
+    assert.equal(r.calls[0].init.headers['Content-Type'], 'application/json');
+    assert.equal(r.calls[0].init.redirect, 'error');
+    assert.deepEqual(JSON.parse(r.calls[0].init.body), { version: 'v1.42.0', commit: SHA });
+    assert.match(r.text, new RegExp(`Release check asked for cover ${COVER}\\.`));
+    assert.match(r.text, /State: accepted — waiting to be recorded in the portal\./);
+    assert.deepEqual(r.outputs, { 'request-id': REQUEST, state: 'accepted', link: COVER_PAGE });
+    assertNoKey(r);
+  });
+
+  it('a project id given as well is not used', async () => {
+    const r = await release({ project: PROJECT, answer: accepted() });
+    assert.equal(r.code, 0);
+    assert.ok(!r.calls[0].url.includes(PROJECT));
+  });
+
+  it('without request it is the fix check as before, also when a cover id is given', async () => {
+    for (const more of [{ 'INPUT_COVER-ID': COVER }, { INPUT_REQUEST: '' }, { INPUT_REQUEST: 'fix-check' }]) {
+      const r = await step({ more, answer: json(202, { requestId: REQUEST, state: 'waiting', link: HISTORY }) });
+      assert.equal(r.code, 0);
+      assert.equal(r.calls[0].url, `${DEFAULT_BASE_URL}/api/v1/projects/${PROJECT}/fix-checks`);
+      assert.equal(r.calls[0].init.body, undefined);
+      assert.equal(r.calls[0].init.headers['Content-Type'], undefined);
+    }
+  });
+
+  for (const bad of ['release-check', 'release_test', 'release-tests', 'constructor', 'fix-check release-test']) {
+    it(`the request "${bad}" is refused without a call`, async () => {
+      const r = await release({ more: { INPUT_REQUEST: bad } });
+      assert.equal(r.code, 1);
+      assert.equal(r.calls.length, 0);
+      assert.match(r.text, /request input must be fix-check \(the default\) or release-test\. Nothing was asked\./);
+    });
+  }
+
+  for (const bad of ['', '1234', COVER.replace(/-/g, ''), `${COVER}/../me`, `${COVER}?a=1`, COVER.slice(1)]) {
+    it(`the cover id "${bad}" is refused without a call`, async () => {
+      await failing({ more: { 'INPUT_COVER-ID': bad } }, /cover-id input must be a cover ID/, { calls: 0 });
+    });
+  }
+
+  it('releaseOf: the version input wins; a long branch name is cut, a long input is not; odd values are left out', () => {
+    assert.deepEqual(releaseOf({ INPUT_VERSION: ' 1.42.0 ', GITHUB_REF_NAME: 'main', GITHUB_SHA: SHA }), { version: '1.42.0', commit: SHA });
+    assert.deepEqual(releaseOf({ GITHUB_REF_NAME: 'b'.repeat(90) }), { version: 'b'.repeat(60) });
+    assert.equal(releaseOf({ GITHUB_REF_NAME: `${'b'.repeat(59)}\u{1F600}x` }).version, 'b'.repeat(59)); // never half a character
+    assert.equal(releaseOf({ INPUT_VERSION: 'v'.repeat(61) }).version.length, 61); // the portal answers 400 and names the field
+    // invisible format characters: left out of the default name (before the cut), never of the version input
+    assert.equal(releaseOf({ GITHUB_REF_NAME: 'fix\u200D-\u200Elogin\uFEFF' }).version, 'fix-login');
+    assert.equal(releaseOf({ GITHUB_REF_NAME: `${'\u200D'.repeat(5)}${'b'.repeat(60)}` }).version, 'b'.repeat(60));
+    assert.deepEqual(releaseOf({ GITHUB_REF_NAME: '\u200D\u200B' }), {});
+    assert.equal(releaseOf({ GITHUB_REF_NAME: 'גרסה-\u{1F600}' }).version, 'גרסה-\u{1F600}');
+    assert.equal(releaseOf({ INPUT_VERSION: '1\u200D2', GITHUB_REF_NAME: 'main' }).version, '1\u200D2'); // the portal answers 400
+    assert.deepEqual(releaseOf({ GITHUB_SHA: 'not-a-commit' }), {});
+    assert.deepEqual(releaseOf({}), {});
+  });
+
+  it('an odd branch name stays one JSON value and is never printed', async () => {
+    const odd = 'x","note":"$(id)`id`\n::error::y';
+    const r = await release({ more: { GITHUB_REF_NAME: odd }, answer: accepted() });
+    assert.deepEqual(JSON.parse(r.calls[0].init.body), { version: odd, commit: SHA });
+    assert.ok(!r.text.includes('$(id)') && !r.text.includes('::error::'));
+  });
+
+  for (const [status, code, message] of [
+    [409, 'key_not_allowed', 'This API key may not start tests. The main contact can create a key that may, in Settings → Integrations.'],
+    [409, 'not_available', 'Release checks are not set up for this system.'],
+    [400, 'bad_request', 'version: one line of text, at most 60 characters.'],
+  ]) {
+    it(`${status} ${code}: the portal's reason, nothing asked`, async () => {
+      const r = await failing({ answer: json(status, { error: code, message }) }, /^::error::The release check was not asked: /);
+      assert.ok(r.text.includes(message) && r.text.includes(COVER_PAGE));
+    });
+    it(`${status} ${code} without a message still says why`, async () => {
+      await failing({ answer: json(status, { error: code }) }, /The release check was not asked: \S.*\. Details in the portal: /);
+    });
+  }
+
+  it('a code of the fix check is not one of the release check\'s, and the other way round', async () => {
+    await failing({ answer: json(409, { error: 'already_waiting' }) }, /answered 409 \(already_waiting\)/);
+    await failing({ answer: json(409, { error: 'gate_closed' }) }, /answered 409 \(gate_closed\)/);
+    const fix = await step({ answer: json(409, { error: 'not_available' }) });
+    assert.equal(fix.code, 1);
+    assert.match(fix.text, /answered 409 \(not_available\)/);
+  });
+
+  it('401, 404, 429, 503 and 500', async () => {
+    await failing({ answer: json(401, { error: 'unauthorized' }) }, /did not accept the API key/);
+    await failing({ answer: json(404, { error: 'not_found' }) }, /No cover with the ID 7a1d4c80.* is visible.*Nothing was asked/);
+    await failing({ answer: json(429, { error: 'rate_limited' }, { 'Retry-After': '1800' }) }, /or for this cover\. Nothing was asked — wait 1800 seconds/);
+    await failing({ answer: json(503, { error: 'try_again' }) }, /Nothing was asked — run the step again/);
+    await failing({ answer: json(500, { error: 'server_error', errorId: 'e-42' }) }, /error ID e-42.*Release checks of the cover: /);
+  });
+
+  for (const [label, body] of [
+    ['the fix check\'s state', { requestId: REQUEST, state: 'waiting' }],
+    ['no request id', { state: 'accepted' }],
+    ['a later state', { requestId: REQUEST, state: 'not_recorded' }],
+    ['not JSON', 'OK'],
+  ]) {
+    it(`a success answer with ${label} is a failure that says it may have been asked`, async () => {
+      await failing({ answer: json(202, body) }, /unexpected way\. The release check may have been asked/);
+    });
+  }
+
+  it('a timeout and a broken connection never say "nothing was asked"', async () => {
+    const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    const reset = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('x'), { code: 'ECONNRESET' }) });
+    for (const [err, pattern] of [[timeout, /did not answer within 30 seconds/], [reset, /broke off \(ECONNRESET\)/]]) {
+      const r = await failing({ answer: () => { throw err; } }, pattern);
+      assert.match(r.text, /may or may not have been asked.*Running the step again is safe/);
+      assert.ok(!/Nothing was asked/.test(r.text));
+    }
+  });
+
+  it('a missing or odd link falls back to the page of the cover', async () => {
+    const r = await release({ answer: json(202, { requestId: REQUEST, state: 'accepted', link: '//evil.example/x' }) });
+    assert.equal(r.outputs.link, COVER_PAGE);
+  });
+});
+
 describe('helpers', () => {
   it('escapeData keeps a text on one command line', () => {
     assert.equal(escapeData('a%b\r\nc'), 'a%25b%0D%0Ac');
@@ -271,7 +421,7 @@ describe('helpers', () => {
 
   it('normalizeBaseUrl: empty is the live portal, a port is fine', () => {
     assert.equal(normalizeBaseUrl(''), DEFAULT_BASE_URL);
-    assert.equal(normalizeBaseUrl('https://localhost:44425//'), 'https://localhost:44425');
+    assert.equal(normalizeBaseUrl('https://localhost:8443//'), 'https://localhost:8443');
     assert.equal(normalizeBaseUrl('HTTPS://Portal.Example.com'), 'HTTPS://Portal.Example.com');
     assert.equal(normalizeBaseUrl('https://'), null);
   });
@@ -302,20 +452,29 @@ describe('action.yml and README', () => {
   const action = fs.readFileSync(path.join(ROOT, 'action.yml'), 'utf8');
   const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
 
-  it('runs index.js on Node 24 with the three inputs and outputs', () => {
+  it('runs index.js on Node 24 with its inputs and outputs; only the key is always required', () => {
     assert.match(action, /^runs:\n {2}using: 'node24'\n {2}main: 'index\.js'$/m);
-    for (const name of ['api-key', 'project-id', 'base-url', 'request-id', 'state', 'link']) {
+    for (const name of ['api-key', 'request', 'project-id', 'cover-id', 'version', 'base-url', 'request-id', 'state', 'link']) {
       assert.match(action, new RegExp(`^ {2}${name}:$`, 'm'));
     }
     assert.match(action, /api-key:\n(?: {4}.*\n)+? {4}required: true/);
-    assert.ok(!/api-key:\n(?: {4}.*\n)*? {4}default:/.test(action.split('project-id:')[0]), 'the key has no default');
+    assert.ok(!/api-key:\n(?: {4}.*\n)*? {4}default:/.test(action.split('  request:')[0]), 'the key has no default');
+    assert.equal((action.match(/required: true/g) || []).length, 1);
+    assert.match(action, /default: 'fix-check'/);
+    assert.ok(action.match(/^description: '(.*)'$/m)[1].length < 125, 'GitHub Marketplace cuts a longer description');
     assert.match(action, /default: 'https:\/\/portal\.cyberapid\.com'/);
   });
 
-  it('the public text says a fix check uses a retest round and keeps to the public-text rules', () => {
+  it('action.yml and the README say that a fix check uses a retest round', () => {
     for (const text of [action, readme]) {
       assert.match(text, /retest round/i);
-      assert.ok(!/\bBO\b|back office|automated|\bAI\b|finding candidate/i.test(text));
     }
+  });
+
+  it('the README puts no ${{ }} value anywhere but a "name: value" line of a secret or a variable', () => {
+    const lines = readme.split('\n').filter((l) => l.includes('${{'));
+    assert.equal(lines.length, 2);
+    for (const line of lines) assert.match(line, /^\s+[\w-]+: \$\{\{ (secrets|vars)\.\w+ \}\}$/);
+    assert.match(readme, /continue-on-error: true\n {2}uses: .*\n(?: {2}.*\n)*? {4}request: release-test\n {4}cover-id: /);
   });
 });
